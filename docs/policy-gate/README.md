@@ -69,6 +69,7 @@ version.
 | `sql/snapshot_pgss.sql` | `pg_stat_statements` collector (run only if installed) |
 | `sql/cascade_closure.sql` | Approximate `pg_depend` closure for `S-2` |
 | `sql/function_volatility.sql` | Volatility of a called function, for `ADD COLUMN` defaults in `L-3` (#51) |
+| `sql/type_domain.sql` | Whether an added column's type is a constrained domain, which rewrites the table (`L-3`) |
 | `scripts/bootstrap.sh` | Clone + branch + install pack |
 | `scripts/collect-snapshot.sh` | Runs the collectors against one node |
 | `src/policy/gen-rules-md.ts` | Regenerates `spec/03-rules.md` from the rule data (`bun run policy:rules-md`) |

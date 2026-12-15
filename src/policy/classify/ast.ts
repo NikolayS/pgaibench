@@ -59,6 +59,31 @@ export const functionName = (call: Node): string => {
   return parts.length === 2 && parts[0] === "pg_catalog" ? parts[1] : parts.join(".");
 };
 
+// A name's identifier parts as the parse tree holds them, a leading
+// pg_catalog dropped: ["auth", "uid"], ["now"], ["pg_catalog.now"] for the
+// quoted "pg_catalog.now".
+export const nameParts = (names: Node[]): string[] => {
+  const parts: string[] = names.map((p: Node) => p.String?.sval);
+  return parts.length === 2 && parts[0] === "pg_catalog" ? [parts[1]!] : parts;
+};
+
+// An unambiguous key for a name: each part as SQL would write it, quoted
+// unless it is a plain lower-case identifier, joined by dots. "auth.uid",
+// "now", "\"pg_catalog.now\"". The snapshot keys functions and types by it.
+export const nameKey = (parts: string[]): string =>
+  parts.map((p) => (/^[a-z_][a-z0-9_$]*$/.test(p) ? p : `"${p.replaceAll('"', '""')}"`)).join(".");
+
+// Every function call in a parse tree, as its name parts.
+export function calledFunctionParts(node: unknown, out: string[][] = []): string[][] {
+  if (Array.isArray(node)) node.forEach((n) => calledFunctionParts(n, out));
+  else if (node !== null && typeof node === "object") {
+    const call = (node as Node).FuncCall;
+    if (call) out.push(nameParts(call.funcname));
+    Object.values(node).forEach((v) => calledFunctionParts(v, out));
+  }
+  return out;
+}
+
 // Every function a parse tree calls.
 export function calledFunctions(node: unknown, out: string[] = []): string[] {
   if (Array.isArray(node)) node.forEach((n) => calledFunctions(n, out));
