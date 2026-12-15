@@ -163,6 +163,15 @@ const constraintSchema = z.object({
   definition: z.string(),
 }).strict();
 
+export const volatilities = ["immutable", "stable", "volatile"] as const;
+
+/**
+ * A function the change request calls, as Postgres would resolve its name
+ * (function_volatility.sql). With several overloads by that name, the most
+ * volatile of them, because the parse tree does not show the argument types.
+ */
+const functionSchema = z.object({ volatility: z.enum(volatilities) }).strict();
+
 /** What DROP ... CASCADE of one target drops, as Postgres's notice lists it (see cascade_closure.sql). */
 const cascadeClosureSchema = z.object({
   refclass: z.enum(["pg_class", "pg_type"]),
@@ -188,6 +197,13 @@ export const stateSnapshotSchema = z.object({
   }).strict()),
   /** CASCADE closures, keyed by each drop target the change request names. */
   cascade: z.record(z.string(), cascadeClosureSchema),
+  /**
+   * The volatility of each function the change request calls, keyed by its name
+   * as the change request writes it ("auth.uid", "gen_random_uuid"); read from
+   * the primary. A function no schema holds is left out. Snapshots from before
+   * #51 have none, so the field defaults to empty.
+   */
+  functions: z.record(z.string(), functionSchema).default({}),
 }).strict().superRefine((s, ctx) => {
   // Rules follow these references, so a dangling one is a collection error.
   for (const [name, rel] of Object.entries(s.relations)) {

@@ -23,6 +23,12 @@ ALTER SEQUENCE public.ticket_seq OWNED BY public.tickets.id;
 CREATE VIEW public.events_2026_view AS SELECT id FROM public.events_2026;
 CREATE TYPE public.order_status_enum AS ENUM ('new', 'paid');
 CREATE TABLE public.order_status_history (id int, status public.order_status_enum);
+-- Functions for the volatility lookup (#51): one in a schema off the search
+-- path, like Supabase's auth.uid(), and an overloaded name whose overloads differ.
+CREATE SCHEMA auth;
+CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$;
+CREATE FUNCTION public.pick(int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 $$;
+CREATE FUNCTION public.pick(text) RETURNS int LANGUAGE sql VOLATILE AS $$ SELECT length($1) $$;
 CREATE ROLE app;
 ALTER ROLE app IN DATABASE postgres SET work_mem = '8MB';
 INSERT INTO public.customers SELECT g, 'c' || g FROM generate_series(1, 100) g;

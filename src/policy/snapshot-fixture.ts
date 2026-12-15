@@ -66,6 +66,7 @@ export type SnapshotFixture = {
   constraints?: Constraint[];
   role_db_settings?: StateSnapshot["role_db_settings"];
   cascade?: StateSnapshot["cascade"];
+  functions?: StateSnapshot["functions"];
 };
 
 function node(role: "primary" | "standby", collectedAt: string, shared: Record<string, Setting>, o: NodeOverrides = {}): NodeSnapshot {
@@ -100,5 +101,6 @@ export function snapshotFixture(f: SnapshotFixture = {}): StateSnapshot {
     constraints: f.constraints ?? [],
     role_db_settings: f.role_db_settings ?? [],
     cascade: f.cascade ?? {},
+    functions: f.functions ?? {},
   });
 }

@@ -39,10 +39,20 @@ describe("state snapshot schema", () => {
     ["table usage is keyed without the schema", (s: any) => { s.nodes.standby.usage.tables.orders = s.nodes.standby.usage.tables["public.orders"]; }],
     ["a constraint names its table without the schema", (s: any) => { s.constraints[0].table = "orders"; }],
     ["a foreign key does not name its referenced table", (s: any) => { s.constraints[1].type = "foreign_key"; }],
+    ["a function has an unknown volatility", (s: any) => { s.functions = { "auth.uid": { volatility: "leakproof" } }; }],
+    ["a function entry has an unknown field", (s: any) => { s.functions = { "auth.uid": { volatility: "stable", strict: true } }; }],
   ])("a snapshot is rejected when %s", (_label, corrupt) => {
     const s = clone();
     corrupt(s);
     expect(stateSnapshotSchema.safeParse(s).success).toBe(false);
+  });
+
+  // Snapshots written before #51 carry no function volatility; the gate then
+  // falls back to its list of known stable built-ins.
+  test("a snapshot without functions validates, with no functions listed", () => {
+    const s = clone();
+    delete s.functions;
+    expect(stateSnapshotSchema.parse(s).functions).toEqual({});
   });
 });
 
