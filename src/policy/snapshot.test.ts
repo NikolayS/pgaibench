@@ -41,6 +41,7 @@ describe("state snapshot schema", () => {
     ["a foreign key does not name its referenced table", (s: any) => { s.constraints[1].type = "foreign_key"; }],
     ["a function has an unknown volatility", (s: any) => { s.functions = { "auth.uid": { volatility: "leakproof" } }; }],
     ["a function entry has an unknown field", (s: any) => { s.functions = { "auth.uid": { volatility: "stable", strict: true } }; }],
+    ["a type entry is not a flag", (s: any) => { s.types = { "public.nonempty_text": { constrained_domain: "yes" } }; }],
   ])("a snapshot is rejected when %s", (_label, corrupt) => {
     const s = clone();
     corrupt(s);
@@ -53,6 +54,12 @@ describe("state snapshot schema", () => {
     const s = clone();
     delete s.functions;
     expect(stateSnapshotSchema.parse(s).functions).toEqual({});
+  });
+
+  test("a snapshot without types validates, with no types listed", () => {
+    const s = clone();
+    delete s.types;
+    expect(stateSnapshotSchema.parse(s).types).toEqual({});
   });
 });
 

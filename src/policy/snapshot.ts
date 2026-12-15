@@ -172,6 +172,13 @@ export const volatilities = ["immutable", "stable", "volatile"] as const;
  */
 const functionSchema = z.object({ volatility: z.enum(volatilities) }).strict();
 
+/**
+ * A type an ADD COLUMN in the change request uses (type_domain.sql). A domain
+ * with a CHECK or NOT NULL constraint, its own or a base domain's, makes
+ * Postgres check every row, so adding a column of it rewrites the table.
+ */
+const typeSchema = z.object({ constrained_domain: z.boolean() }).strict();
+
 /** What DROP ... CASCADE of one target drops, as Postgres's notice lists it (see cascade_closure.sql). */
 const cascadeClosureSchema = z.object({
   refclass: z.enum(["pg_class", "pg_type"]),
@@ -198,12 +205,18 @@ export const stateSnapshotSchema = z.object({
   /** CASCADE closures, keyed by each drop target the change request names. */
   cascade: z.record(z.string(), cascadeClosureSchema),
   /**
-   * The volatility of each function the change request calls, keyed by its name
-   * as the change request writes it ("auth.uid", "gen_random_uuid"); read from
-   * the primary. A function no schema holds is left out. Snapshots from before
-   * #51 have none, so the field defaults to empty.
+   * The volatility of each function the change request calls, keyed by nameKey
+   * of its name as written ("auth.uid", "gen_random_uuid", "\"pg_catalog.now\"");
+   * read from the primary. A function no schema holds is left out. Snapshots
+   * from before #51 have none, so the field defaults to empty.
    */
   functions: z.record(z.string(), functionSchema).default({}),
+  /**
+   * Each type an ADD COLUMN in the change request uses, keyed like functions;
+   * read from the primary. Built-ins Postgres qualifies itself (int, boolean)
+   * and arrays are not looked up; a name that is not a type (serial) is left out.
+   */
+  types: z.record(z.string(), typeSchema).default({}),
 }).strict().superRefine((s, ctx) => {
   // Rules follow these references, so a dangling one is a collection error.
   for (const [name, rel] of Object.entries(s.relations)) {
