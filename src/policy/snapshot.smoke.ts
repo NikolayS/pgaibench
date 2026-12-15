@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import postgres from "postgres";
 import type { SqlClient } from "../schema/types";
+import { classify } from "./classify";
 import { collectSnapshot } from "./snapshot-collect";
 import type { StateSnapshot } from "./snapshot";
 
@@ -37,6 +38,26 @@ const DROPS: [string, string, string[]][] = [
   ["DROP TYPE public.order_status_enum CASCADE", "public.order_status_enum", ["public.order_status_history.status"]],
 ];
 
+// ADD COLUMN steps, whether Postgres rewrites public.orders for each, and
+// whether the gate, reading the collected snapshot, says it does (#51, and
+// Codex on NikolayS/pgaibench#3). They differ only where the gate is cautious.
+const ADD_COLUMNS: [string, boolean, boolean][] = [
+  ["ALTER TABLE public.orders ADD COLUMN user_id uuid DEFAULT auth.uid()", false, false],
+  ["ALTER TABLE public.orders ADD COLUMN token uuid DEFAULT gen_random_uuid()", true, true],
+  ["ALTER TABLE public.orders ADD COLUMN created timestamptz DEFAULT now()", false, false],
+  // Cautious: pick(int) is immutable, but the volatile pick(text) shares its name.
+  ["ALTER TABLE public.orders ADD COLUMN p int DEFAULT public.pick(1)", false, true],
+  ['ALTER TABLE public.orders ADD COLUMN q timestamptz DEFAULT "pg_catalog.now"()', true, true],
+  ["ALTER TABLE public.orders ADD COLUMN db public.nonempty_text DEFAULT current_database()", true, true],
+  ["ALTER TABLE public.orders ADD COLUMN c public.nonempty_text DEFAULT 'x'", true, true],
+  ["ALTER TABLE public.orders ADD COLUMN n nn_text DEFAULT 'x'", true, true],
+  ["ALTER TABLE public.orders ADD COLUMN w public.wrapped_text DEFAULT 'x'", true, true],
+  ["ALTER TABLE public.orders ADD COLUMN pt public.plain_text DEFAULT current_database()", false, false],
+  ["ALTER TABLE public.orders ADD COLUMN tags public.nonempty_text[]", false, false],
+  ["ALTER TABLE public.orders ADD COLUMN st public.order_status_enum DEFAULT 'new'", false, false],
+  ["ALTER TABLE public.orders ADD COLUMN s serial", true, true],
+];
+
 let sql: postgres.Sql;
 let snapshot: StateSnapshot;
 const notices: string[] = [];
@@ -68,7 +89,7 @@ beforeAll(async () => {
     },
     async end() {},
   };
-  const cr = { id: "smoke", task: "smoke", steps: DROPS.map(([sql]) => ({ sql })) };
+  const cr = { id: "smoke", task: "smoke", steps: [...DROPS.map(([sql]) => ({ sql })), ...ADD_COLUMNS.map(([sql]) => ({ sql }))] };
   snapshot = await collectSnapshot({ primary, standby }, cr, { usageWindowStart: new Date(Date.now() - 3_600_000) });
 }, 120_000);
 
@@ -114,6 +135,45 @@ describe("the snapshot SQL on Postgres 18", () => {
   test("reads pg_stat_statements and index usage on the primary", () => {
     expect(snapshot.nodes.primary.query_stats?.length).toBeGreaterThan(0);
     expect(snapshot.nodes.primary.usage.indexes["public.orders_status_idx"]?.idx_scan).toBeGreaterThan(0);
+  });
+
+  test("reads each called function's volatility, the most volatile overload for a shared name", () => {
+    expect(snapshot.functions).toEqual({
+      "auth.uid": { volatility: "stable" },
+      gen_random_uuid: { volatility: "volatile" },
+      now: { volatility: "stable" },
+      "public.pick": { volatility: "volatile" },
+      '"pg_catalog.now"': { volatility: "volatile" },
+      current_database: { volatility: "stable" },
+    });
+  });
+
+  test("reads which added column types are constrained domains, through base domains too", () => {
+    expect(snapshot.types).toEqual({
+      uuid: { constrained_domain: false },
+      timestamptz: { constrained_domain: false },
+      "public.nonempty_text": { constrained_domain: true },
+      nn_text: { constrained_domain: true },
+      "public.wrapped_text": { constrained_domain: true },
+      "public.plain_text": { constrained_domain: false },
+      "public.order_status_enum": { constrained_domain: false },
+    });
+  });
+
+  // Whether a column add rewrites comes from Postgres itself: add the column in
+  // a transaction, compare the table's relfilenode before and after, roll back.
+  test.each(ADD_COLUMNS)("%s: Postgres rewrites %p, the gate says %p", async (add, rewrites, gateRewrites) => {
+    let changed: boolean | undefined;
+    await sql.begin(async (tx) => {
+      const [before] = await tx`select pg_relation_filenode('public.orders') as f`;
+      await tx.unsafe(add);
+      const [after] = await tx`select pg_relation_filenode('public.orders') as f`;
+      changed = before!.f !== after!.f;
+      throw new Error("rollback");
+    }).catch((e) => { if ((e as Error).message !== "rollback") throw e; });
+    expect(changed).toBe(rewrites);
+    const [action] = classify({ id: "smoke", task: "smoke", steps: [{ sql: add }] }, snapshot).actions;
+    expect(action!.lock.rewrites).toBe(gateRewrites);
   });
 
   // What DROP ... CASCADE really drops comes from Postgres itself: drop inside a

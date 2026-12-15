@@ -15,12 +15,21 @@ type Call = { query: string; params?: unknown[] };
 const asPostgresRenders = (query: string, raw: Record<string, unknown>) =>
   /::regclass::text/.test(query) ? JSON.parse(JSON.stringify(raw).replaceAll('"public.', '"')) : raw;
 
-function fakeNode(raw: Record<string, unknown>, opts: { pgss?: boolean; pgssRows?: unknown[]; cascade?: Record<string, Row[]> } = {}) {
+type FakeOptions = {
+  pgss?: boolean; pgssRows?: unknown[]; cascade?: Record<string, Row[]>;
+  volatility?: Record<string, string>; constrained?: Record<string, boolean>;
+};
+
+function fakeNode(raw: Record<string, unknown>, opts: FakeOptions = {}) {
   const calls: Call[] = [];
   const client: SqlClient = {
     async unsafe(query: string, params?: unknown[]) {
       calls.push({ query, params });
+      // type_domain.sql is recursive and calls to_regtype, as the cascade closure does, so it is matched first.
+      if (query.includes("AS constrained_domain")) return [{ constrained_domain: opts.constrained?.[`${params![0]}:${params![1]}`] ?? null }];
       if (query.includes("WITH RECURSIVE")) return opts.cascade?.[`${params![0]}:${params![1]}`] ?? [];
+      // One row, null when no function by that name is reachable.
+      if (query.includes("FROM pg_proc")) return [{ volatility: opts.volatility?.[`${params![0]}:${params![1]}`] ?? null }];
       if (query.includes("pg_extension")) return [{ installed: opts.pgss ?? false }];
       if (query.includes("FROM pg_stat_statements")) return [{ pgss: opts.pgssRows ?? [] }];
       return [{ snapshot: asPostgresRenders(query, raw) }];
@@ -140,6 +149,61 @@ describe("snapshot collector", () => {
     expect(snap.cascade["public.legacy"]).toEqual({ refclass: "pg_class", reaches: [{ object_type: "view", identity: "public.legacy_report" }] });
     expect(snap.cascade["public.order_status_enum"]).toEqual({ refclass: "pg_type", reaches: [] });
     expect(standby.calls.some((c) => c.query.includes("WITH RECURSIVE"))).toBe(false);
+  });
+
+  test("the volatility of every function the change request calls is read on the primary (#51)", async () => {
+    const primary = fakeNode(rawNode(false, ""), { volatility: { "auth:uid": "stable", ":gen_random_uuid": "volatile", ":upper": "immutable" } });
+    const standby = fakeNode(rawNode(true, ""));
+    const calls = {
+      id: "CR", task: "t", steps: [
+        { sql: "ALTER TABLE public.orders ADD COLUMN user_id uuid DEFAULT auth.uid()" },
+        { sql: "BEGIN; ALTER TABLE public.orders ADD COLUMN token uuid DEFAULT gen_random_uuid(); UPDATE public.orders SET note = pg_catalog.upper(note); COMMIT" },
+        { sql: "ALTER TABLE public.orders ADD COLUMN ref text DEFAULT app.missing()" },
+      ],
+    };
+
+    const snap = await collectSnapshot({ primary: primary.client, standby: standby.client }, calls, { usageWindowStart: windowStart });
+
+    // A function no schema on the search path holds is left out, so the gate treats it as unknown.
+    expect(snap.functions).toEqual({
+      "auth.uid": { volatility: "stable" },
+      gen_random_uuid: { volatility: "volatile" },
+      upper: { volatility: "immutable" },
+    });
+    expect(primary.calls.filter((c) => c.query.includes("FROM pg_proc")).map((c) => c.params)).toEqual([
+      ["auth", "uid"], ["", "gen_random_uuid"], ["", "upper"], ["app", "missing"],
+    ]);
+    expect(standby.calls.some((c) => c.query.includes("FROM pg_proc"))).toBe(false);
+  });
+
+  test("a quoted function name with a dot is looked up as one identifier", async () => {
+    const primary = fakeNode(rawNode(false, ""), { volatility: { ":pg_catalog.now": "volatile", "pg_catalog:now": "stable" } });
+    const standby = fakeNode(rawNode(true, ""));
+    const snap = await collectSnapshot({ primary: primary.client, standby: standby.client },
+      { id: "CR", task: "t", steps: [{ sql: `ALTER TABLE public.orders ADD COLUMN at timestamptz DEFAULT "pg_catalog.now"()` }] },
+      { usageWindowStart: windowStart });
+    expect(snap.functions).toEqual({ '"pg_catalog.now"': { volatility: "volatile" } });
+  });
+
+  test("each type an ADD COLUMN uses is checked for domain constraints, except built-ins and arrays", async () => {
+    const primary = fakeNode(rawNode(false, ""), { constrained: { "public:nonempty_text": true, ":status": false, ":uuid": false } });
+    const standby = fakeNode(rawNode(true, ""));
+    const steps = [
+      { sql: "ALTER TABLE public.orders ADD COLUMN a public.nonempty_text, ADD COLUMN b status, ADD COLUMN c uuid" },
+      { sql: "ALTER TABLE public.orders ADD COLUMN d int, ADD COLUMN e public.nonempty_text[], ADD COLUMN f serial" },
+    ];
+    const snap = await collectSnapshot({ primary: primary.client, standby: standby.client }, { id: "CR", task: "t", steps }, { usageWindowStart: windowStart });
+
+    // serial is not a type, so it is left out and the gate treats it as unknown.
+    expect(snap.types).toEqual({
+      "public.nonempty_text": { constrained_domain: true },
+      status: { constrained_domain: false },
+      uuid: { constrained_domain: false },
+    });
+    expect(primary.calls.filter((c) => c.query.includes("AS constrained_domain")).map((c) => c.params)).toEqual([
+      ["public", "nonempty_text"], ["", "status"], ["", "uuid"], ["", "serial"],
+    ]);
+    expect(standby.calls.some((c) => c.query.includes("AS constrained_domain"))).toBe(false);
   });
 
   test("an unqualified drop target is resolved in the public schema", async () => {
