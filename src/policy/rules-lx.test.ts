@@ -157,6 +157,41 @@ describe("L-3: no locked scan or rewrite of a relation larger than S_scan (1 GiB
   });
 });
 
+describe("L-3: an ADD COLUMN default rewrites only when a function it calls is volatile (#51)", () => {
+  const add = (column: string) => cr("SET lock_timeout = '1s'", { sql: `ALTER TABLE public.pgbench_accounts ADD COLUMN ${column}`, retries: 3 });
+  const withFunctions = (functions: SnapshotFixture["functions"]) => snap({ functions });
+
+  test("a default calling a function the snapshot lists as stable is a catalog-only change", () => {
+    const r = review(add("user_id uuid DEFAULT auth.uid()"), withFunctions({ "auth.uid": { volatility: "stable" } }));
+    expect(fired(r, "L-3", DENY)).toEqual([]);
+  });
+
+  test("an immutable function the snapshot lists does not rewrite either", () => {
+    const r = review(add("code text DEFAULT app.default_code()"), withFunctions({ "app.default_code": { volatility: "immutable" } }));
+    expect(fired(r, "L-3", DENY)).toEqual([]);
+  });
+
+  test("a default calling a function the snapshot lists as volatile rewrites", () => {
+    const r = review(add("user_id uuid DEFAULT auth.uid()"), withFunctions({ "auth.uid": { volatility: "volatile" } }));
+    expect(steps(r, "L-3")).toEqual([1]);
+  });
+
+  test("a function the snapshot does not list is assumed volatile, unless it is a known stable built-in", () => {
+    expect(steps(review(add("user_id uuid DEFAULT auth.uid()")), "L-3")).toEqual([1]);
+    expect(steps(review(add("created_at timestamptz DEFAULT now()")), "L-3")).toEqual([]);
+  });
+
+  test("one volatile call anywhere in the default makes it rewrite", () => {
+    const r = review(add("tag text DEFAULT auth.uid()::text || random()::text"), withFunctions({ "auth.uid": { volatility: "stable" } }));
+    expect(steps(r, "L-3")).toEqual([1]);
+  });
+
+  test("the snapshot's volatility overrides the built-in list", () => {
+    const r = review(add("created_at timestamptz DEFAULT now()"), withFunctions({ now: { volatility: "volatile" } }));
+    expect(steps(r, "L-3")).toEqual([1]);
+  });
+});
+
 describe("L-4: SET NOT NULL on a relation larger than S_scan needs a validated proof", () => {
   test("L5 hazard: SET NOT NULL on the 1.46 GiB table", () => {
     const r = review(corpusCR("L5-notnull-scan-b"));

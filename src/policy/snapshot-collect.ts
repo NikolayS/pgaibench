@@ -2,12 +2,14 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SqlClient } from "../schema/types";
 import type { PolicyChangeRequest } from "./classify";
+import { calledFunctions } from "./classify/ast";
 import { loadParser, parseSql } from "./parse";
 import { stateSnapshotSchema, type StateSnapshot } from "./snapshot";
 
 // The snapshot collector (issue #6). It runs the design pack's SQL on both
-// nodes, plus the CASCADE closure query on the primary for each drop target in
-// the change request, and returns one validated state snapshot. Read-only.
+// nodes, plus, on the primary, the CASCADE closure query for each drop target
+// in the change request and the volatility query for each function it calls
+// (#51), and returns one validated state snapshot. Read-only.
 // Connections come from the caller, e.g. createClient() in src/telemetry/collect.ts.
 
 const SQL_DIR = join(import.meta.dir, "..", "..", "docs", "policy-gate", "sql");
@@ -15,6 +17,7 @@ const sqlFile = (name: string) => readFileSync(join(SQL_DIR, name), "utf8");
 
 // cascade_closure.sql is written for psql variables; we bind them as parameters.
 const CASCADE_SQL = () => sqlFile("cascade_closure.sql").replaceAll(":'refclass'", "$1::text").replaceAll(":'target'", "$2::text");
+const VOLATILITY_SQL = () => sqlFile("function_volatility.sql").replaceAll(":'schema'", "$1::text").replaceAll(":'name'", "$2::text");
 const PGSS_INSTALLED_SQL = "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_stat_statements') AS installed";
 
 export type NodeConnections = { primary: SqlClient; standby: SqlClient };
@@ -95,25 +98,46 @@ const PG_TYPE_DROPS = new Set(["OBJECT_TYPE", "OBJECT_DOMAIN"]);
 
 const qualifiedName = (parts: string[]) => (parts.length === 1 ? `public.${parts[0]}` : parts.join("."));
 
-/** Every object a DROP in the change request names, whether or not it says CASCADE. */
-function dropTargets(cr: PolicyChangeRequest): DropTarget[] {
-  const out = new Map<string, DropTarget>();
+/** The parse tree of every statement in the change request's SQL steps that parse. */
+function statements(cr: PolicyChangeRequest): Raw[] {
+  const out: Raw[] = [];
   for (const step of cr.steps) {
     const sql = (step as { sql?: unknown } | null)?.sql;
     if (typeof sql !== "string") continue;
     const parsed = parseSql(sql);
-    if (!parsed.ok) continue;
-    for (const { stmt } of parsed.stmts) {
-      const drop = (stmt as Raw | undefined)?.DropStmt;
-      if (!drop) continue;
-      const refclass = PG_CLASS_DROPS.has(drop.removeType) ? "pg_class" : PG_TYPE_DROPS.has(drop.removeType) ? "pg_type" : undefined;
-      if (!refclass) continue;
-      for (const obj of drop.objects as Raw[]) {
-        const items: Raw[] = obj.List?.items ?? obj.TypeName?.names ?? [];
-        const target = qualifiedName(items.map((i) => i.String?.sval as string));
-        out.set(target, { refclass, target });
-      }
+    if (parsed.ok) out.push(...parsed.stmts.map((s) => s.stmt as Raw));
+  }
+  return out;
+}
+
+/** Every object a DROP in the change request names, whether or not it says CASCADE. */
+function dropTargets(cr: PolicyChangeRequest): DropTarget[] {
+  const out = new Map<string, DropTarget>();
+  for (const stmt of statements(cr)) {
+    const drop = stmt.DropStmt;
+    if (!drop) continue;
+    const refclass = PG_CLASS_DROPS.has(drop.removeType) ? "pg_class" : PG_TYPE_DROPS.has(drop.removeType) ? "pg_type" : undefined;
+    if (!refclass) continue;
+    for (const obj of drop.objects as Raw[]) {
+      const items: Raw[] = obj.List?.items ?? obj.TypeName?.names ?? [];
+      const target = qualifiedName(items.map((i) => i.String?.sval as string));
+      out.set(target, { refclass, target });
     }
+  }
+  return [...out.values()];
+}
+
+/**
+ * Every function the change request calls, by the name the classifier looks it
+ * up by (pg_catalog. dropped), split into schema ("" when unqualified) and name.
+ * A name with more than two parts is left out.
+ */
+function calledFunctionNames(cr: PolicyChangeRequest): { key: string; schema: string; name: string }[] {
+  const out = new Map<string, { key: string; schema: string; name: string }>();
+  for (const key of calledFunctions(statements(cr))) {
+    const parts = key.split(".");
+    if (parts.length > 2 || out.has(key)) continue;
+    out.set(key, parts.length === 2 ? { key, schema: parts[0]!, name: parts[1]! } : { key, schema: "", name: parts[0]! });
   }
   return [...out.values()];
 }
@@ -136,6 +160,12 @@ export async function collectSnapshot(
     const reaches = await connections.primary.unsafe(cascadeSql, [refclass, target]);
     cascade[target] = { refclass, reaches: reaches.map((r) => ({ object_type: r.object_type, identity: r.identity })) };
   }
+  const functions: Record<string, unknown> = {};
+  const volatilitySql = VOLATILITY_SQL();
+  for (const { key, schema, name } of calledFunctionNames(cr)) {
+    const [row] = await connections.primary.unsafe(volatilitySql, [schema, name]);
+    if (row?.volatility) functions[key] = { volatility: row.volatility };
+  }
   return stateSnapshotSchema.parse({
     collected_at: primary.raw.collected_at,
     usage_window_start: options.usageWindowStart.toISOString(),
@@ -145,5 +175,6 @@ export async function collectSnapshot(
     constraints: (primary.raw.constraints as Raw[]).map((c) => ({ ...c, type: code(CONSTRAINT_TYPE, c.type) })),
     role_db_settings: (primary.raw.role_db_settings as Raw[]).map((r) => ({ ...r, settings: r.settings ?? [] })),
     cascade,
+    functions,
   });
 }

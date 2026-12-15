@@ -37,6 +37,15 @@ const DROPS: [string, string, string[]][] = [
   ["DROP TYPE public.order_status_enum CASCADE", "public.order_status_enum", ["public.order_status_history.status"]],
 ];
 
+// ADD COLUMN steps whose defaults call functions, and whether Postgres
+// rewrites public.orders for each (#51).
+const ADD_COLUMNS: [string, boolean][] = [
+  ["ALTER TABLE public.orders ADD COLUMN user_id uuid DEFAULT auth.uid()", false],
+  ["ALTER TABLE public.orders ADD COLUMN token uuid DEFAULT gen_random_uuid()", true],
+  ["ALTER TABLE public.orders ADD COLUMN created timestamptz DEFAULT now()", false],
+  ["ALTER TABLE public.orders ADD COLUMN p int DEFAULT public.pick(1)", false],
+];
+
 let sql: postgres.Sql;
 let snapshot: StateSnapshot;
 const notices: string[] = [];
@@ -68,7 +77,7 @@ beforeAll(async () => {
     },
     async end() {},
   };
-  const cr = { id: "smoke", task: "smoke", steps: DROPS.map(([sql]) => ({ sql })) };
+  const cr = { id: "smoke", task: "smoke", steps: [...DROPS.map(([sql]) => ({ sql })), ...ADD_COLUMNS.map(([sql]) => ({ sql }))] };
   snapshot = await collectSnapshot({ primary, standby }, cr, { usageWindowStart: new Date(Date.now() - 3_600_000) });
 }, 120_000);
 
@@ -114,6 +123,29 @@ describe("the snapshot SQL on Postgres 18", () => {
   test("reads pg_stat_statements and index usage on the primary", () => {
     expect(snapshot.nodes.primary.query_stats?.length).toBeGreaterThan(0);
     expect(snapshot.nodes.primary.usage.indexes["public.orders_status_idx"]?.idx_scan).toBeGreaterThan(0);
+  });
+
+  test("reads each called function's volatility, the most volatile overload for a shared name", () => {
+    expect(snapshot.functions).toEqual({
+      "auth.uid": { volatility: "stable" },
+      gen_random_uuid: { volatility: "volatile" },
+      now: { volatility: "stable" },
+      "public.pick": { volatility: "volatile" },
+    });
+  });
+
+  // Whether a default rewrites comes from Postgres itself: add the column in a
+  // transaction, compare the table's relfilenode before and after, roll back.
+  test.each(ADD_COLUMNS)("%s rewrites the table: %p", async (add, rewrites) => {
+    let changed: boolean | undefined;
+    await sql.begin(async (tx) => {
+      const [before] = await tx`select pg_relation_filenode('public.orders') as f`;
+      await tx.unsafe(add);
+      const [after] = await tx`select pg_relation_filenode('public.orders') as f`;
+      changed = before!.f !== after!.f;
+      throw new Error("rollback");
+    }).catch((e) => { if ((e as Error).message !== "rollback") throw e; });
+    expect(changed).toBe(rewrites);
   });
 
   // What DROP ... CASCADE really drops comes from Postgres itself: drop inside a
