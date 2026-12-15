@@ -29,6 +29,15 @@ CREATE SCHEMA auth;
 CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT NULL::uuid $$;
 CREATE FUNCTION public.pick(int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT $1 $$;
 CREATE FUNCTION public.pick(text) RETURNS int LANGUAGE sql VOLATILE AS $$ SELECT length($1) $$;
+-- A volatile function whose quoted name contains a dot, as pg_catalog.now
+-- would be written unquoted (Codex on NikolayS/pgaibench#3).
+CREATE FUNCTION public."pg_catalog.now"() RETURNS timestamptz LANGUAGE sql VOLATILE AS $$ SELECT clock_timestamp() $$;
+-- Domains for the constrained-domain lookup: a CHECK, a NOT NULL, one built
+-- on a constrained domain, and one with no constraint.
+CREATE DOMAIN public.nonempty_text AS text CHECK (VALUE <> '');
+CREATE DOMAIN public.nn_text AS text NOT NULL;
+CREATE DOMAIN public.wrapped_text AS public.nonempty_text;
+CREATE DOMAIN public.plain_text AS text;
 CREATE ROLE app;
 ALTER ROLE app IN DATABASE postgres SET work_mem = '8MB';
 INSERT INTO public.customers SELECT g, 'c' || g FROM generate_series(1, 100) g;

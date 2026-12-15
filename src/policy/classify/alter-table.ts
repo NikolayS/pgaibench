@@ -1,6 +1,6 @@
 import { LOCK_PROFILES, type ActionLock } from "../locks";
 import type { StateSnapshot } from "../snapshot";
-import { calledFunctions, defElemValue, qualify, typeName, type Node } from "./ast";
+import { calledFunctionParts, defElemValue, nameKey, nameParts, qualify, typeName, type Node } from "./ast";
 import { deny, ok, type Classified, type ActionDraft, type ClassifiedAction, type ConstraintInfo, type StatementClassifier } from "./types";
 
 const CONSTRAINT_TYPES: Record<string, ConstraintInfo["type"]> = {
@@ -16,10 +16,33 @@ const CONSTRAINT_TYPES: Record<string, ConstraintInfo["type"]> = {
 // be stable or immutable, and assume any other function is volatile.
 const STABLE_DEFAULTS = new Set(["now", "transaction_timestamp", "statement_timestamp", "lower", "upper", "length", "abs", "round"]);
 
-const isVolatile = (name: string, snapshot: StateSnapshot) => {
-  const known = snapshot.functions[name];
-  return known ? known.volatility === "volatile" : !STABLE_DEFAULTS.has(name);
+const isVolatile = (parts: string[], snapshot: StateSnapshot) => {
+  const key = nameKey(parts);
+  if (Object.hasOwn(snapshot.functions, key)) return snapshot.functions[key]!.volatility === "volatile";
+  return !(parts.length === 1 && STABLE_DEFAULTS.has(parts[0]!));
 };
+
+// Adding a column of a domain with a CHECK or NOT NULL constraint rewrites the
+// table whatever the default, because Postgres checks every row (checked on PG
+// 18.4). The snapshot says which types are such domains. Built-ins the parser
+// qualifies with pg_catalog (int, boolean, varchar) and arrays never are; for
+// any other type the snapshot does not list, we fall back to these built-ins
+// written without a schema, which resolve to pg_catalog first, and assume any
+// other type is a constrained domain. serial is not on the list: it adds a
+// nextval() default, which rewrites.
+const BUILTIN_TYPES = new Set([
+  "text", "uuid", "json", "jsonb", "bytea", "date", "time", "timetz", "timestamp", "timestamptz", "interval",
+  "bool", "int2", "int4", "int8", "float4", "float8", "numeric", "varchar", "bpchar", "money", "inet", "cidr",
+  "macaddr", "macaddr8", "xml", "tsvector", "tsquery", "oid", "name",
+]);
+
+function isConstrainedDomain(t: Node | undefined, snapshot: StateSnapshot): boolean {
+  if (!t || t.arrayBounds || t.names?.[0]?.String?.sval === "pg_catalog") return false;
+  const parts = nameParts(t.names);
+  const key = nameKey(parts);
+  if (Object.hasOwn(snapshot.types, key)) return snapshot.types[key]!.constrained_domain;
+  return !(parts.length === 1 && BUILTIN_TYPES.has(parts[0]!));
+}
 
 // ADD COLUMN constraints that store a value per row, so the table is rewritten
 // (a stored generated or identity column; a PG 18 virtual column stores
@@ -53,7 +76,8 @@ function classifyAlterTable(body: Node, step: number, snapshot: StateSnapshot): 
       case "AT_AddColumn": {
         const constraints: Node[] = (cmd.def?.ColumnDef?.constraints ?? []).map((c: Node) => c.Constraint ?? {});
         const defaults = constraints.filter((c) => c.contype === "CONSTR_DEFAULT");
-        const rewrites = calledFunctions(defaults).some((f) => isVolatile(f, snapshot))
+        const rewrites = calledFunctionParts(defaults).some((f) => isVolatile(f, snapshot))
+          || isConstrainedDomain(cmd.def?.ColumnDef?.typeName, snapshot)
           || constraints.some(rewritingColumnConstraint);
         const scans = rewrites || constraints.some((c) => SCANNING_COLUMN_CONSTRAINTS.has(c.contype));
         actions.push({ ...base, action: "ddl.add_column", column: cmd.def?.ColumnDef?.colname,

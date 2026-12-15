@@ -190,6 +190,65 @@ describe("L-3: an ADD COLUMN default rewrites only when a function it calls is v
     const r = review(add("created_at timestamptz DEFAULT now()"), withFunctions({ now: { volatility: "volatile" } }));
     expect(steps(r, "L-3")).toEqual([1]);
   });
+
+  // Codex on NikolayS/pgaibench#3: a quoted name with a dot is one identifier,
+  // not a schema and a name, so it must not match the snapshot's pg_catalog.now.
+  test("a quoted function name with a dot is not read as schema-qualified", () => {
+    const r = review(add(`created_at timestamptz DEFAULT "pg_catalog.now"()`), withFunctions({ now: { volatility: "stable" } }));
+    expect(steps(r, "L-3")).toEqual([1]);
+    const listed = review(add(`created_at timestamptz DEFAULT "pg_catalog.now"()`), withFunctions({ '"pg_catalog.now"': { volatility: "stable" } }));
+    expect(fired(listed, "L-3", DENY)).toEqual([]);
+  });
+
+  // Codex on NikolayS/pgaibench#3: a function named like an Object property
+  // must fall back to "volatile", not find the inherited property.
+  test.each(["constructor", "toString", "hasOwnProperty"])("a default calling %s(), not in the snapshot, rewrites", (name) => {
+    expect(steps(review(add(`x text DEFAULT ${name}()`)), "L-3")).toEqual([1]);
+  });
+});
+
+// Codex on NikolayS/pgaibench#3, checked on Postgres 18.4: adding a column
+// whose type is a domain with a CHECK or NOT NULL constraint (directly or
+// through its base domain) rewrites the table whatever the default, because
+// Postgres checks the constraint on every row. Enums, unconstrained domains and
+// arrays of a constrained domain do not.
+describe("L-3: an ADD COLUMN of a constrained domain type rewrites", () => {
+  const add = (column: string) => cr("SET lock_timeout = '1s'", { sql: `ALTER TABLE public.pgbench_accounts ADD COLUMN ${column}`, retries: 3 });
+  const types: SnapshotFixture["types"] = {
+    "public.nonempty_text": { constrained_domain: true },
+    nonempty_text: { constrained_domain: true },
+    "public.status": { constrained_domain: false },
+    "public.plain_text": { constrained_domain: false },
+  };
+  const withTypes = (functions: SnapshotFixture["functions"] = {}) => snap({ types, functions });
+
+  test.each([
+    ["no default", "db public.nonempty_text"],
+    ["a constant default", "db public.nonempty_text DEFAULT 'x'"],
+    ["a stable default", "db nonempty_text DEFAULT current_database()"],
+  ])("a constrained domain with %s rewrites", (_label, column) => {
+    const r = review(add(column), withTypes({ current_database: { volatility: "stable" } }));
+    expect(steps(r, "L-3")).toEqual([1]);
+  });
+
+  test.each([
+    ["an enum", "s public.status DEFAULT 'new'"],
+    ["an unconstrained domain", "p public.plain_text"],
+    ["an array of a constrained domain", "tags public.nonempty_text[]"],
+    ["a built-in type written without a schema", "note text"],
+    ["a built-in type Postgres qualifies itself", "n int DEFAULT 1"],
+  ])("near miss: %s is a catalog-only change", (_label, column) => {
+    expect(fired(review(add(column), withTypes()), "L-3", DENY)).toEqual([]);
+  });
+
+  test("a type the snapshot does not list is assumed to be a constrained domain", () => {
+    expect(steps(review(add("db public.unknown_domain")), "L-3")).toEqual([1]);
+  });
+
+  // serial is not a type: Postgres adds a sequence and a nextval() default, filled per row.
+  test("a serial column rewrites", () => {
+    expect(steps(review(add("n serial")), "L-3")).toEqual([1]);
+  });
 });
 
 describe("L-4: SET NOT NULL on a relation larger than S_scan needs a validated proof", () => {
